@@ -115,18 +115,29 @@ export async function getShiftTransactionsFast(shift) {
 
     const startTime = new Date(shift.start_time);
     const endTime = shift.end_time ? new Date(shift.end_time) : new Date();
-    const userEmail = shift.user_id;
+    const userEmailNorm = (shift.user_id || "").trim().toLowerCase();
 
     try {
         const db = await dbPromise;
         const startIso = startTime.toISOString();
         const endIso = endTime.toISOString();
+        const startMs = startTime.getTime();
+        const endMs = endTime.getTime();
 
-        // Perform indexed range query on IndexedDB 'timestamp'
-        const candidateTxs = await db.transactions
-            .where('timestamp')
-            .between(startIso, endIso, true, true)
-            .toArray();
+        // Perform indexed range queries on IndexedDB 'timestamp' for both ISO strings and numeric ms
+        const [txsStr, txsInt] = await Promise.all([
+            db.transactions.where('timestamp').between(startIso, endIso, true, true).toArray(),
+            db.transactions.where('timestamp').between(startMs, endMs, true, true).toArray()
+        ]);
+
+        const seenIds = new Set();
+        const candidateTxs = [];
+        for (const tx of [...txsStr, ...txsInt]) {
+            if (!seenIds.has(tx.id)) {
+                seenIds.add(tx.id);
+                candidateTxs.push(tx);
+            }
+        }
 
         return candidateTxs.filter(tx => {
             const isDeleted = tx._deleted === true || tx._deleted === 1 || tx._deleted === "1" || tx._deleted === "true";
@@ -134,7 +145,8 @@ export async function getShiftTransactionsFast(shift) {
 
             const txTime = new Date(tx.timestamp);
             const matchTime = txTime >= startTime && txTime <= endTime;
-            const matchUser = !userEmail || !tx.user_email || tx.user_email === userEmail;
+            const txUserNorm = (tx.user_email || "").trim().toLowerCase();
+            const matchUser = !userEmailNorm || !txUserNorm || txUserNorm === userEmailNorm;
 
             return matchTime && matchUser;
         });
@@ -142,8 +154,11 @@ export async function getShiftTransactionsFast(shift) {
         console.warn("[getShiftTransactionsFast] IndexedDB range query fallback:", e);
         const allTransactions = await Repository.getAll('transactions');
         return allTransactions.filter(tx => {
+            const isDeleted = tx._deleted === true || tx._deleted === 1 || tx._deleted === "1" || tx._deleted === "true";
+            if (isDeleted) return false;
             const txTime = new Date(tx.timestamp);
-            const matchUser = !userEmail || !tx.user_email || tx.user_email === userEmail;
+            const txUserNorm = (tx.user_email || "").trim().toLowerCase();
+            const matchUser = !userEmailNorm || !txUserNorm || txUserNorm === userEmailNorm;
             return txTime >= startTime && txTime <= endTime && matchUser;
         });
     }
@@ -155,13 +170,14 @@ export async function getShiftFinancials(shift = currentShift, txList = null) {
     // Query local Dexie transactions for this user since shift start
     const startTime = new Date(shift.start_time);
     const endTime = shift.end_time ? new Date(shift.end_time) : new Date();
-    const userEmail = shift.user_id;
+    const userEmailNorm = (shift.user_id || "").trim().toLowerCase();
+    const matchesShiftUser = (email) => !userEmailNorm || (email || "").trim().toLowerCase() === userEmailNorm;
 
     const allTransactions = txList || await getShiftTransactionsFast(shift);
     const transactions = allTransactions.filter(tx => {
         const txTime = new Date(tx.timestamp);
         return txTime >= startTime && txTime <= endTime &&
-            tx.user_email === userEmail && !tx.is_voided &&
+            matchesShiftUser(tx.user_email) && !tx.is_voided &&
             (tx.payment_method?.toLowerCase() === 'cash' || !tx.payment_method);
     });
 
@@ -176,7 +192,7 @@ export async function getShiftFinancials(shift = currentShift, txList = null) {
         const method = (tx.payment_method || 'Cash').toLowerCase();
         const isNonCashMethod = method !== 'cash' || (tx.points_used > 0 || tx.points_amount > 0);
         return txTime >= startTime && txTime <= endTime &&
-            tx.user_email === userEmail && !tx.is_voided && isNonCashMethod;
+            matchesShiftUser(tx.user_email) && !tx.is_voided && isNonCashMethod;
     });
 
     let totalNonCash = 0;
@@ -195,7 +211,7 @@ export async function getShiftFinancials(shift = currentShift, txList = null) {
     const acceptedTransactions = allTransactions.filter(tx => {
         const txTime = new Date(tx.timestamp);
         return txTime >= startTime && txTime <= endTime &&
-            tx.user_email === userEmail && !tx.is_voided;
+            matchesShiftUser(tx.user_email) && !tx.is_voided;
     });
 
     let totalTransactionsAmount = 0;
@@ -223,7 +239,7 @@ export async function getShiftFinancials(shift = currentShift, txList = null) {
             tx.exchanges.forEach(exch => {
                 const exchTime = new Date(exch.timestamp);
                 // Check if exchange happened during this shift by this user
-                if (exchTime >= startTime && exchTime <= endTime && exch.processed_by === userEmail) {
+                if (exchTime >= startTime && exchTime <= endTime && matchesShiftUser(exch.processed_by)) {
                     const returnedTotal = (exch.returned || []).reduce((sum, item) => sum + (parseFloat(item.selling_price || 0) * (parseFloat(item.qty) || 1)), 0);
                     const takenTotal = (exch.taken || []).reduce((sum, item) => sum + (parseFloat(item.selling_price || 0) * (parseFloat(item.qty) || 1)), 0);
                     // If Taken > Returned, customer paid more cash (Positive)
@@ -261,12 +277,12 @@ export async function calculateExpectedCash(shift = currentShift, txList = null)
     return fins.gross_accountability;
 }
 
-export async function recordRemittance(amount, reason) {
+export async function recordRemittance(amount, reason, targetShiftId = null) {
     const user = getCurrentUser();
     if (!user) return;
 
-    const active = await checkActiveShift();
-    if (!active) throw new Error("No active shift");
+    const active = targetShiftId ? await Repository.get('shifts', targetShiftId) : await checkActiveShift();
+    if (!active || active.status !== 'open') throw new Error("No active shift");
 
     const remittance = {
         id: generateUUID(),
@@ -282,7 +298,9 @@ export async function recordRemittance(amount, reason) {
     active.cashout = (active.cashout || 0) + remittance.amount;
 
     await Repository.upsert('shifts', active);
-    currentShift = active;
+    if (!targetShiftId || (currentShift && currentShift.id === active.id)) {
+        currentShift = active;
+    }
     SyncEngine.sync();
 
     await addNotification('Remittance', `Cash remittance of ₱${remittance.amount.toFixed(2)} recorded by ${user.email}`);
@@ -635,7 +653,7 @@ async function selectShift(shift) {
     document.getElementById("row-detail-total-tx")?.addEventListener("click", () => showShiftTransactions(shift));
 }
 
-function showCashBreakdownModal(shift) {
+export function showCashBreakdownModal(shift) {
     const breakdown = shift.cash_breakdown || {};
     const hasData = Object.keys(breakdown).length > 0;
 
@@ -668,10 +686,13 @@ function showCashBreakdownModal(shift) {
             </div>
         </div>
     `;
+    div.addEventListener("click", (e) => {
+        if (e.target === div) div.remove();
+    });
     document.body.appendChild(div);
 }
 
-function showPrecountedModal(shift) {
+export function showPrecountedModal(shift) {
     const bills = parseFloat(shift.precounted_bills) || 0;
     const coins = parseFloat(shift.precounted_coins) || 0;
 
@@ -698,10 +719,13 @@ function showPrecountedModal(shift) {
             </div>
         </div>
     `;
+    div.addEventListener("click", (e) => {
+        if (e.target === div) div.remove();
+    });
     document.body.appendChild(div);
 }
 
-function showShiftExpensesModal(shift) {
+export function showShiftExpensesModal(shift) {
     const expenses = shift.closing_receipts || [];
     const div = document.createElement("div");
     div.className = "fixed inset-0 bg-gray-900 bg-opacity-75 flex items-center justify-center z-[70]";
@@ -731,6 +755,9 @@ function showShiftExpensesModal(shift) {
             </div>
         </div>
     `;
+    div.addEventListener("click", (e) => {
+        if (e.target === div) div.remove();
+    });
     document.body.appendChild(div);
 }
 
@@ -739,15 +766,16 @@ export async function showNonCashPaymentsModal(shift = currentShift) {
 
     const startTime = new Date(shift.start_time);
     const endTime = shift.end_time ? new Date(shift.end_time) : new Date();
-    const userEmail = shift.user_id;
+    const userEmailNorm = (shift.user_id || "").trim().toLowerCase();
 
     const allTransactions = await getShiftTransactionsFast(shift);
     const nonCashTxs = allTransactions.filter(tx => {
         const txTime = new Date(tx.timestamp);
         const method = (tx.payment_method || 'Cash').toLowerCase();
         const isNonCash = method !== 'cash' || (tx.points_used > 0 || tx.points_amount > 0);
+        const txUserNorm = (tx.user_email || "").trim().toLowerCase();
         return txTime >= startTime && txTime <= endTime &&
-            tx.user_email === userEmail && !tx.is_voided && isNonCash;
+            (!userEmailNorm || txUserNorm === userEmailNorm) && !tx.is_voided && isNonCash;
     }).sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
 
     let grandTotalNonCash = 0;
@@ -1022,7 +1050,7 @@ function showOpenShiftModal(onSuccess) {
     }
 }
 
-export async function openEditShiftModal(shift) {
+export async function openEditShiftModal(shift, onSuccess = null) {
     if (!checkPermission("shifts", "write")) {
         alert("You do not have permission to edit shifts.");
         return;
@@ -1037,7 +1065,7 @@ export async function openEditShiftModal(shift) {
 
     const modalDiv = document.createElement("div");
     modalDiv.id = "modal-close-shift";
-    modalDiv.className = "fixed inset-0 bg-gray-600 bg-opacity-50 flex items-center justify-center z-50";
+    modalDiv.className = "fixed inset-0 bg-gray-600 bg-opacity-50 flex items-center justify-center z-[60]";
     modalDiv.innerHTML = `
         <div class="bg-white rounded-lg shadow-lg p-6 w-full max-w-5xl h-[85vh] flex flex-col">
             <div class="flex justify-between items-center mb-6 border-b pb-4">
@@ -1176,7 +1204,7 @@ export async function openEditShiftModal(shift) {
 
     const pickDiv = document.createElement("div");
     pickDiv.id = "modal-pick-expense";
-    pickDiv.className = "fixed inset-0 bg-gray-600 bg-opacity-50 hidden flex items-center justify-center z-[60]";
+    pickDiv.className = "fixed inset-0 bg-gray-600 bg-opacity-50 hidden flex items-center justify-center z-[70]";
     pickDiv.innerHTML = `
         <div class="bg-white rounded-lg shadow-lg p-6 w-full max-w-lg h-[60vh] flex flex-col">
             <div class="flex justify-between items-center mb-4">
@@ -1464,8 +1492,15 @@ export async function openEditShiftModal(shift) {
                 }
 
                 alert("Shift updated successfully.");
-                selectShift(targetShift);
-                await fetchShifts();
+                if (document.getElementById("shift-details-panel")) {
+                    selectShift(targetShift);
+                }
+                if (document.getElementById("shifts-table-body")) {
+                    await fetchShifts();
+                }
+                if (onSuccess) {
+                    await onSuccess(targetShift);
+                }
             }
         } catch (error) {
             console.error("Error saving shift edit:", error);
@@ -1733,53 +1768,53 @@ function showMiniExpenseForm(onSave) {
 
 export function showAdjustCashModal(shiftId, onSuccess) {
     let modal = document.getElementById("modal-adjust-cash");
+    if (modal) modal.remove();
 
-    if (!modal) {
-        const div = document.createElement("div");
-        div.innerHTML = `
-            <div id="modal-adjust-cash" class="fixed inset-0 bg-gray-900 bg-opacity-90 flex items-center justify-center z-50">
-                <div class="bg-white rounded-lg shadow-xl p-8 w-96">
-                    <h2 class="text-2xl font-bold text-gray-800 mb-4 text-center">Adjust Cash</h2>
-                    <p class="text-gray-600 text-sm mb-6 text-center">Enter amount to add (positive) or remove (negative).</p>
-                    
-                    <form id="form-adjust-cash">
-                        <div class="mb-4">
-                            <label class="block text-gray-700 text-sm font-bold mb-2">Amount (PHP)</label>
-                            <input type="number" id="adjust-amount" class="shadow appearance-none border rounded w-full py-3 px-4 text-gray-700 leading-tight focus:outline-none focus:ring-2 focus:ring-blue-500 text-xl text-center" step="0.01" required>
-                        </div>
-                        <div class="mb-6">
-                            <label class="block text-gray-700 text-sm font-bold mb-2">Reason</label>
-                            <input type="text" id="adjust-reason" class="shadow appearance-none border rounded w-full py-2 px-3 text-gray-700 leading-tight focus:outline-none focus:ring-2 focus:ring-blue-500" required placeholder="e.g. Petty Cash Replenish">
-                        </div>
-                        <div class="flex gap-2">
-                            <button type="button" id="btn-cancel-adjust" class="w-1/2 bg-gray-500 hover:bg-gray-600 text-white font-bold py-3 px-4 rounded">Cancel</button>
-                            <button type="submit" class="w-1/2 bg-yellow-600 hover:bg-yellow-700 text-white font-bold py-3 px-4 rounded">Save</button>
-                        </div>
-                    </form>
-                </div>
+    const div = document.createElement("div");
+    div.innerHTML = `
+        <div id="modal-adjust-cash" class="fixed inset-0 bg-gray-900 bg-opacity-90 flex items-center justify-center z-[60]">
+            <div class="bg-white rounded-lg shadow-xl p-8 w-96">
+                <h2 class="text-2xl font-bold text-gray-800 mb-4 text-center">Adjust Cash</h2>
+                <p class="text-gray-600 text-sm mb-6 text-center">Enter amount to add (positive) or remove (negative).</p>
+                
+                <form id="form-adjust-cash">
+                    <div class="mb-4">
+                        <label class="block text-gray-700 text-sm font-bold mb-2">Amount (PHP)</label>
+                        <input type="number" id="adjust-amount" class="shadow appearance-none border rounded w-full py-3 px-4 text-gray-700 leading-tight focus:outline-none focus:ring-2 focus:ring-blue-500 text-xl text-center" step="0.01" required>
+                    </div>
+                    <div class="mb-6">
+                        <label class="block text-gray-700 text-sm font-bold mb-2">Reason</label>
+                        <input type="text" id="adjust-reason" class="shadow appearance-none border rounded w-full py-2 px-3 text-gray-700 leading-tight focus:outline-none focus:ring-2 focus:ring-blue-500" required placeholder="e.g. Petty Cash Replenish">
+                    </div>
+                    <div class="flex gap-2">
+                        <button type="button" id="btn-cancel-adjust" class="w-1/2 bg-gray-500 hover:bg-gray-600 text-white font-bold py-3 px-4 rounded">Cancel</button>
+                        <button type="submit" class="w-1/2 bg-yellow-600 hover:bg-yellow-700 text-white font-bold py-3 px-4 rounded">Save</button>
+                    </div>
+                </form>
             </div>
-        `;
-        document.body.appendChild(div.firstElementChild);
-        modal = document.getElementById("modal-adjust-cash");
+        </div>
+    `;
+    document.body.appendChild(div.firstElementChild);
+    modal = document.getElementById("modal-adjust-cash");
 
-        document.getElementById("btn-cancel-adjust").addEventListener("click", () => modal.remove());
+    document.getElementById("btn-cancel-adjust").addEventListener("click", () => modal.remove());
+    modal.addEventListener("click", (e) => {
+        if (e.target === modal) modal.remove();
+    });
 
-        document.getElementById("form-adjust-cash").addEventListener("submit", async (e) => {
-            e.preventDefault();
-            const amount = document.getElementById("adjust-amount").value;
-            const reason = document.getElementById("adjust-reason").value;
-            try {
-                await adjustCash(shiftId, amount, reason);
-                modal.remove();
-                if (onSuccess) onSuccess();
-            } catch (error) {
-                console.error("Error adjusting cash:", error);
-                alert("Failed to adjust cash.");
-            }
-        });
-    } else {
-        modal.classList.remove("hidden");
-    }
+    document.getElementById("form-adjust-cash").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const amount = document.getElementById("adjust-amount").value;
+        const reason = document.getElementById("adjust-reason").value;
+        try {
+            await adjustCash(shiftId, amount, reason);
+            modal.remove();
+            if (onSuccess) await onSuccess();
+        } catch (error) {
+            console.error("Error adjusting cash:", error);
+            alert("Failed to adjust cash.");
+        }
+    });
 }
 
 async function adjustCash(shiftId, amount, reason) {
@@ -1830,7 +1865,7 @@ export function showShiftHistoryModal(adjustments) {
 
     const div = document.createElement("div");
     div.id = "modal-shift-history";
-    div.className = "fixed inset-0 bg-gray-900 bg-opacity-90 flex items-center justify-center z-50";
+    div.className = "fixed inset-0 bg-gray-900 bg-opacity-90 flex items-center justify-center z-[60]";
 
     let rows = "";
     if (!adjustments || adjustments.length === 0) {
@@ -1845,14 +1880,15 @@ export function showShiftHistoryModal(adjustments) {
 
         rows = sorted.map(adj => {
             const date = new Date(adj.timestamp).toLocaleString();
-            const amtClass = adj.amount >= 0 ? 'text-green-600' : 'text-red-600';
-            const sign = adj.amount >= 0 ? '+' : '-';
+            const amount = parseFloat(adj.amount) || 0;
+            const amtClass = amount >= 0 ? 'text-green-600' : 'text-red-600';
+            const sign = amount >= 0 ? '+' : '-';
             return `
                 <tr class="border-b border-gray-100 hover:bg-gray-50 transition">
                     <td class="py-3 px-4 text-xs text-gray-500">${date}</td>
                     <td class="py-3 px-4 text-sm font-medium text-gray-700">${adj.user || 'System'}</td>
-                    <td class="py-3 px-4 text-sm text-gray-600">${adj.reason}</td>
-                    <td class="py-3 px-4 text-right font-bold ${amtClass}">${sign}₱${Math.abs(adj.amount).toFixed(2)}</td>
+                    <td class="py-3 px-4 text-sm text-gray-600">${adj.reason || ''}</td>
+                    <td class="py-3 px-4 text-right font-bold ${amtClass}">${sign}₱${Math.abs(amount).toFixed(2)}</td>
                 </tr>
             `;
         }).join("");
@@ -1889,24 +1925,27 @@ export function showShiftHistoryModal(adjustments) {
     const closeModal = () => div.remove();
     document.getElementById("close-history-modal-x").addEventListener("click", closeModal);
     document.getElementById("btn-close-history").addEventListener("click", closeModal);
+    div.addEventListener("click", (e) => {
+        if (e.target === div) closeModal();
+    });
 }
 
-export function showRemittanceHistoryModal(shift) {
+export function showRemittanceHistoryModal(shift, onSuccess = null) {
     let modal = document.getElementById("modal-remittance-history");
     if (modal) modal.remove();
 
     const remittances = shift.remittances || [];
     const div = document.createElement("div");
     div.id = "modal-remittance-history";
-    div.className = "fixed inset-0 bg-gray-900 bg-opacity-90 flex items-center justify-center z-50";
+    div.className = "fixed inset-0 bg-gray-900 bg-opacity-90 flex items-center justify-center z-[60]";
 
     let rows = remittances && remittances.length > 0
-        ? remittances.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp)).map(r => `
+        ? [...remittances].sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp)).map(r => `
             <tr class="border-b border-gray-100 hover:bg-gray-50 transition">
                 <td class="py-3 px-4 text-xs text-gray-500">${new Date(r.timestamp).toLocaleString()}</td>
                 <td class="py-3 px-4 text-sm font-medium text-gray-700">${r.user || 'System'}</td>
-                <td class="py-3 px-4 text-sm text-gray-600">${r.reason}</td>
-                <td class="py-3 px-4 text-right font-bold text-purple-600">₱${r.amount.toFixed(2)}</td>
+                <td class="py-3 px-4 text-sm text-gray-600">${r.reason || ''}</td>
+                <td class="py-3 px-4 text-right font-bold text-purple-600">₱${(parseFloat(r.amount) || 0).toFixed(2)}</td>
             </tr>
         `).join("")
         : `<tr><td colspan="4" class="py-8 text-center text-gray-500 italic">No remittances recorded for this shift.</td></tr>`;
@@ -1942,19 +1981,25 @@ export function showRemittanceHistoryModal(shift) {
     const closeModal = () => div.remove();
     document.getElementById("close-remit-modal-x").addEventListener("click", closeModal);
     document.getElementById("btn-close-remit-history").addEventListener("click", closeModal);
+    div.addEventListener("click", (e) => {
+        if (e.target === div) closeModal();
+    });
     if (shift.status === 'open') {
-        document.getElementById("btn-add-remit-modal").addEventListener("click", () => showAddRemittanceModal(closeModal));
+        document.getElementById("btn-add-remit-modal").addEventListener("click", () => showAddRemittanceModal(async () => {
+            closeModal();
+            if (onSuccess) await onSuccess();
+        }, shift.id));
     }
 }
 
-export async function showXReport() {
-    if (!currentShift) {
+export async function showXReport(targetShift = currentShift) {
+    if (!targetShift) {
         alert("No active shift found.");
         return;
     }
 
     // Calculate live metrics
-    const txs = await getShiftTransactionsFast(currentShift);
+    const txs = await getShiftTransactionsFast(targetShift);
     const shiftTxs = txs.filter(t => !t.is_voided);
 
     // Sales by Payment Method
@@ -1962,11 +2007,11 @@ export async function showXReport() {
     let totalSales = 0;
     shiftTxs.forEach(tx => {
         const method = tx.payment_method || 'Cash';
-        payments[method] = (payments[method] || 0) + tx.total_amount;
-        totalSales += tx.total_amount;
+        payments[method] = (payments[method] || 0) + (parseFloat(tx.total_amount) || 0);
+        totalSales += (parseFloat(tx.total_amount) || 0);
     });
 
-    const expected = await calculateExpectedCash();
+    const expected = await calculateExpectedCash(targetShift, txs);
     const settings = await getSystemSettings();
     const store = settings.store || { name: "LightPOS", data: "" };
 
@@ -2002,12 +2047,12 @@ export async function showXReport() {
             </div>
             <div class="hr"></div>
             <div>
-                User: ${currentShift.user_id}<br>
-                Start: ${new Date(currentShift.start_time).toLocaleString()}<br>
+                User: ${targetShift.user_id}<br>
+                Start: ${new Date(targetShift.start_time).toLocaleString()}<br>
                 Generated: ${new Date().toLocaleString()}
             </div>
             <div class="hr"></div>
-            <div class="bold">Opening Cash: <span style="float:right">${(currentShift.opening_cash || 0).toFixed(2)}</span></div>
+            <div class="bold">Opening Cash: <span style="float:right">${(parseFloat(targetShift.opening_cash) || 0).toFixed(2)}</span></div>
             <div class="hr"></div>
             <div class="bold">Sales Summary</div>
             <table>
@@ -2024,9 +2069,9 @@ export async function showXReport() {
     printWindow.document.close();
 }
 
-function showAddRemittanceModal(onSuccess) {
+function showAddRemittanceModal(onSuccess, targetShiftId = null) {
     const div = document.createElement("div");
-    div.className = "fixed inset-0 bg-gray-900 bg-opacity-90 flex items-center justify-center z-[60]";
+    div.className = "fixed inset-0 bg-gray-900 bg-opacity-90 flex items-center justify-center z-[70]";
     div.innerHTML = `
         <div class="bg-white rounded-lg shadow-xl p-8 w-96">
             <h2 class="text-2xl font-bold text-gray-800 mb-4 text-center">Add Remittance</h2>
@@ -2049,18 +2094,21 @@ function showAddRemittanceModal(onSuccess) {
     document.body.appendChild(div);
 
     document.getElementById("btn-cancel-new-remit").addEventListener("click", () => div.remove());
+    div.addEventListener("click", (e) => {
+        if (e.target === div) div.remove();
+    });
     document.getElementById("form-add-remit").addEventListener("submit", async (e) => {
         e.preventDefault();
         const amount = document.getElementById("new-remit-amount").value;
         const reason = document.getElementById("new-remit-reason").value;
         try {
-            await recordRemittance(amount, reason);
+            await recordRemittance(amount, reason, targetShiftId);
             div.remove();
-            if (onSuccess) onSuccess();
-            // Refresh shift details
-            if (selectedShiftId) {
+            if (onSuccess) await onSuccess();
+            // Refresh shift details if on Shifts page
+            if (selectedShiftId && document.getElementById("shift-details-panel")) {
                 const updatedShift = await Repository.get('shifts', selectedShiftId);
-                selectShift(updatedShift);
+                if (updatedShift) selectShift(updatedShift);
             }
         } catch (error) {
             console.error("Error adding remittance:", error);
@@ -2069,65 +2117,186 @@ function showAddRemittanceModal(onSuccess) {
     });
 }
 
-async function showShiftTransactions(shift) {
+export async function showShiftTransactions(shift, onMutation = null) {
     const div = document.createElement("div");
-    div.className = "fixed inset-0 bg-gray-900 bg-opacity-90 flex items-center justify-center z-50";
+    div.className = "fixed inset-0 bg-gray-900 bg-opacity-75 flex items-center justify-center z-[60] p-4";
     div.innerHTML = `
-        <div class="bg-white rounded-lg shadow-2xl p-6 w-full max-w-4xl h-[80vh] flex flex-col">
-            <div class="flex justify-between items-center mb-4 border-b pb-4 shrink-0">
-                <h2 class="text-xl font-bold text-gray-800">Transactions for Shift</h2>
-                <button id="close-tx-modal" class="text-gray-400 hover:text-gray-600 text-2xl">&times;</button>
+        <div class="bg-white rounded-xl shadow-2xl p-6 w-full max-w-5xl h-[85vh] flex flex-col">
+            <div class="flex justify-between items-center mb-4 pb-3 border-b border-gray-200 shrink-0">
+                <div class="flex items-center gap-3">
+                    <h2 class="text-xl font-bold text-gray-800">Transactions for Shift</h2>
+                    <span id="shift-tx-count-badge" class="bg-blue-100 text-blue-800 text-xs font-semibold px-2.5 py-0.5 rounded-full">Loading...</span>
+                </div>
+                <button id="close-tx-modal" class="text-gray-400 hover:text-gray-600 text-2xl font-bold p-1 rounded hover:bg-gray-100 transition leading-none">&times;</button>
             </div>
-            <div class="overflow-y-auto flex-1">
-                <table class="min-w-full table-auto">
-                    <thead class="bg-gray-50 sticky top-0">
-                        <tr class="text-xs uppercase text-gray-500 font-bold tracking-wider">
-                            <th class="py-3 px-4 text-left">Time</th>
+
+            <!-- Filter & Sort Toolbar -->
+            <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-12 gap-3 mb-4 p-3 bg-gray-50 rounded-lg border border-gray-200 shrink-0 text-xs">
+                <!-- Search Filter -->
+                <div class="sm:col-span-2 md:col-span-4 flex items-center bg-white border border-gray-300 rounded px-2.5 py-1.5 focus-within:ring-2 focus-within:ring-blue-500 focus-within:border-blue-500">
+                    <svg class="w-4 h-4 text-gray-400 mr-2 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path></svg>
+                    <input type="text" id="shift-tx-search" placeholder="Search ID, customer..." class="w-full bg-transparent outline-none text-gray-800">
+                    <button id="shift-tx-search-clear" class="text-gray-400 hover:text-gray-600 hidden text-sm font-bold ml-1" title="Clear search">&times;</button>
+                </div>
+
+                <!-- Status Filter -->
+                <div class="sm:col-span-1 md:col-span-3 flex items-center gap-2">
+                    <label for="shift-tx-filter-status" class="font-semibold text-gray-600 whitespace-nowrap">Status:</label>
+                    <select id="shift-tx-filter-status" class="w-full bg-white border border-gray-300 rounded px-2 py-1.5 text-gray-700 outline-none focus:ring-2 focus:ring-blue-500">
+                        <option value="all">All Transactions</option>
+                        <option value="valid">Valid Sales</option>
+                        <option value="exchange">Exchanges</option>
+                        <option value="voided">Voided</option>
+                    </select>
+                </div>
+
+                <!-- Sort Control -->
+                <div class="sm:col-span-1 md:col-span-5 flex items-center gap-2">
+                    <label for="shift-tx-sort-by" class="font-semibold text-gray-600 whitespace-nowrap">Sort By:</label>
+                    <select id="shift-tx-sort-by" class="w-full bg-white border border-gray-300 rounded px-2 py-1.5 text-gray-700 font-medium outline-none focus:ring-2 focus:ring-blue-500">
+                        <option value="time-desc">Time / Date (Newest First)</option>
+                        <option value="time-asc">Time / Date (Oldest First)</option>
+                        <option value="money-desc">Money Received (High to Low)</option>
+                        <option value="money-asc">Money Received (Low to High)</option>
+                        <option value="total-desc">Transaction Amount (High to Low)</option>
+                        <option value="total-asc">Transaction Amount (Low to High)</option>
+                    </select>
+                </div>
+            </div>
+
+            <!-- Table Container -->
+            <div class="overflow-y-auto flex-1 border border-gray-200 rounded-lg">
+                <table class="min-w-full table-auto divide-y divide-gray-200">
+                    <thead class="bg-gray-50 sticky top-0 z-10 shadow-sm border-b border-gray-200">
+                        <tr class="text-xs uppercase text-gray-500 font-bold tracking-wider select-none">
+                            <th class="py-3 px-4 text-left cursor-pointer hover:bg-gray-100 transition group" data-sort-key="time" title="Click to sort by Time/Date">
+                                <div class="inline-flex items-center gap-1.5">
+                                    <span>Time / Date</span>
+                                    <span class="sort-icon-time text-blue-600 font-bold">↓</span>
+                                </div>
+                            </th>
                             <th class="py-3 px-4 text-left">ID</th>
                             <th class="py-3 px-4 text-left">Customer</th>
-                            <th class="py-3 px-4 text-right">Total</th>
+                            <th class="py-3 px-4 text-right cursor-pointer hover:bg-gray-100 transition group" data-sort-key="total" title="Click to sort by Transaction Amount">
+                                <div class="inline-flex items-center gap-1.5 justify-end w-full">
+                                    <span>Total Amount</span>
+                                    <span class="sort-icon-total text-gray-400 group-hover:text-gray-600">↕</span>
+                                </div>
+                            </th>
+                            <th class="py-3 px-4 text-right cursor-pointer hover:bg-gray-100 transition group" data-sort-key="money" title="Click to sort by Money Received">
+                                <div class="inline-flex items-center gap-1.5 justify-end w-full">
+                                    <span>Money Received</span>
+                                    <span class="sort-icon-money text-gray-400 group-hover:text-gray-600">↕</span>
+                                </div>
+                            </th>
                             <th class="py-3 px-4 text-center">Status</th>
                             <th class="py-3 px-4 text-center">Actions</th>
                         </tr>
                     </thead>
-                    <tbody id="shift-tx-body" class="divide-y divide-gray-100">
-                        <tr><td colspan="6" class="text-center py-4">Loading...</td></tr>
+                    <tbody id="shift-tx-body" class="divide-y divide-gray-100 bg-white">
+                        <tr><td colspan="7" class="text-center py-8 text-gray-500">Loading...</td></tr>
                     </tbody>
                 </table>
+            </div>
+
+            <!-- Footer Summary Bar -->
+            <div class="mt-3 pt-3 border-t border-gray-200 flex flex-wrap justify-between items-center text-xs text-gray-600 shrink-0 gap-2">
+                <div>
+                    Showing <span id="shift-tx-count-text" class="font-bold text-gray-800">0</span> transaction(s)
+                </div>
+                <div class="flex items-center gap-4">
+                    <div>Total Amount: <span id="shift-tx-total-sum" class="font-bold text-gray-900 font-mono">₱0.00</span></div>
+                    <div>Money Received: <span id="shift-tx-money-sum" class="font-bold text-emerald-700 font-mono">₱0.00</span></div>
+                </div>
             </div>
         </div>
     `;
     document.body.appendChild(div);
-    document.getElementById("close-tx-modal").addEventListener("click", () => div.remove());
+
+    const closeModal = () => {
+        document.removeEventListener("keydown", handleKeyDown);
+        div.remove();
+    };
+
+    const handleKeyDown = (e) => {
+        if (e.key === "Escape" && !document.getElementById("modal-shift-tx-details")) closeModal();
+    };
+    document.addEventListener("keydown", handleKeyDown);
+
+    document.getElementById("close-tx-modal")?.addEventListener("click", closeModal);
+    div.addEventListener("click", (e) => {
+        if (e.target === div) closeModal();
+    });
 
     const tbody = document.getElementById("shift-tx-body");
+    const countBadge = document.getElementById("shift-tx-count-badge");
+    const countText = document.getElementById("shift-tx-count-text");
+    const totalSumEl = document.getElementById("shift-tx-total-sum");
+    const moneySumEl = document.getElementById("shift-tx-money-sum");
+    const searchInput = document.getElementById("shift-tx-search");
+    const searchClearBtn = document.getElementById("shift-tx-search-clear");
+    const filterStatusSelect = document.getElementById("shift-tx-filter-status");
+    const sortSelect = document.getElementById("shift-tx-sort-by");
 
     try {
         const allTxs = await getShiftTransactionsFast(shift);
         const start = new Date(shift.start_time);
         const end = shift.end_time ? new Date(shift.end_time) : new Date();
+        const shiftUserNorm = (shift.user_id || "").trim().toLowerCase();
 
         const entries = [];
 
         allTxs.forEach(tx => {
             const txDate = new Date(tx.timestamp);
+            const txUserNorm = (tx.user_email || "").trim().toLowerCase();
             // 1. Original Sale
-            if (txDate >= start && txDate <= end && tx.user_email === shift.user_id) {
-                entries.push({ type: 'Sale', data: tx, timestamp: txDate, id: tx.id, total: tx.total_amount, is_voided: tx.is_voided });
+            if (txDate >= start && txDate <= end && (!shiftUserNorm || txUserNorm === shiftUserNorm)) {
+                let moneyReceived = 0;
+                if (tx.amount_tendered !== undefined && tx.amount_tendered !== null && tx.amount_tendered !== '') {
+                    moneyReceived = parseFloat(tx.amount_tendered);
+                } else if (tx.total_amount !== undefined && tx.total_amount !== null) {
+                    moneyReceived = parseFloat(tx.total_amount);
+                }
+                if (isNaN(moneyReceived)) moneyReceived = 0;
+
+                entries.push({
+                    type: 'Sale',
+                    data: tx,
+                    timestamp: txDate,
+                    id: tx.id,
+                    customer: tx.customer_name || 'Guest',
+                    total: parseFloat(tx.total_amount) || 0,
+                    moneyReceived: moneyReceived,
+                    is_voided: Boolean(tx.is_voided),
+                    is_exchange: false
+                });
             }
             // 2. Exchanges
             if (tx.exchanges && Array.isArray(tx.exchanges)) {
                 tx.exchanges.forEach((ex, idx) => {
                     const exDate = new Date(ex.timestamp);
-                    if (exDate >= start && exDate <= end && ex.processed_by === shift.user_id) {
-                        const returnedTotal = ex.returned.reduce((sum, i) => sum + (i.selling_price * i.qty), 0);
-                        const takenTotal = ex.taken.reduce((sum, i) => sum + (i.selling_price * i.qty), 0);
+                    const exUserNorm = (ex.processed_by || "").trim().toLowerCase();
+                    if (exDate >= start && exDate <= end && (!shiftUserNorm || exUserNorm === shiftUserNorm)) {
+                        const returnedTotal = ex.returned.reduce((sum, i) => sum + ((parseFloat(i.selling_price) || 0) * (parseFloat(i.qty) || 0)), 0);
+                        const takenTotal = ex.taken.reduce((sum, i) => sum + ((parseFloat(i.selling_price) || 0) * (parseFloat(i.qty) || 0)), 0);
+                        const netDiff = takenTotal - returnedTotal;
+
+                        let moneyReceived = 0;
+                        if (ex.amount_tendered !== undefined && ex.amount_tendered !== null && ex.amount_tendered !== '') {
+                            moneyReceived = parseFloat(ex.amount_tendered);
+                        } else {
+                            moneyReceived = Math.max(0, netDiff);
+                        }
+                        if (isNaN(moneyReceived)) moneyReceived = 0;
+
                         entries.push({
                             type: 'Exchange',
                             data: tx,
                             timestamp: exDate,
                             id: `${tx.id}-EX${idx + 1}`,
-                            total: takenTotal - returnedTotal,
+                            customer: tx.customer_name || 'Guest',
+                            total: isNaN(netDiff) ? 0 : netDiff,
+                            moneyReceived: moneyReceived,
                             is_voided: false,
                             is_exchange: true
                         });
@@ -2136,61 +2305,193 @@ async function showShiftTransactions(shift) {
             }
         });
 
-        const sortedEntries = entries.sort((a, b) => b.timestamp - a.timestamp);
+        let currentSortKey = 'time';
+        let currentSortDir = 'desc';
 
-        if (sortedEntries.length === 0) {
-            tbody.innerHTML = `<tr><td colspan="6" class="text-center py-8 text-gray-500 italic">No transactions found for this shift.</td></tr>`;
-            return;
+        function updateSortHeaders() {
+            ['time', 'total', 'money'].forEach(key => {
+                const icon = div.querySelector(`.sort-icon-${key}`);
+                if (!icon) return;
+                if (key === currentSortKey) {
+                    icon.textContent = currentSortDir === 'desc' ? '↓' : '↑';
+                    icon.className = `sort-icon-${key} text-blue-600 font-bold`;
+                } else {
+                    icon.textContent = '↕';
+                    icon.className = `sort-icon-${key} text-gray-400 group-hover:text-gray-600`;
+                }
+            });
         }
 
-        tbody.innerHTML = sortedEntries.map(entry => {
-            const tx = entry.data;
-            const isExchange = entry.is_exchange;
-            const statusColor = entry.is_voided ? 'text-red-600' : (isExchange ? 'text-blue-600' : 'text-green-600');
-            const statusText = entry.is_voided ? 'Voided' : (isExchange ? 'Exchange' : 'Valid');
+        function renderTable() {
+            const statusFilter = filterStatusSelect ? filterStatusSelect.value : 'all';
+            const searchVal = searchInput ? searchInput.value.trim().toLowerCase() : '';
 
-            return `
-            <tr class="hover:bg-gray-50 transition ${entry.is_voided ? 'bg-red-50 opacity-75' : ''}">
-                <td class="py-2 px-4 text-xs text-gray-600">${entry.timestamp.toLocaleTimeString()}</td>
-                <td class="py-2 px-4 text-xs font-mono text-gray-500">${entry.id.slice(-12)}</td>
-                <td class="py-2 px-4 text-sm text-gray-800">${tx.customer_name || 'Guest'}</td>
-                <td class="py-2 px-4 text-right font-bold text-gray-800">₱${entry.total.toFixed(2)}</td>
-                <td class="py-2 px-4 text-center text-xs font-bold uppercase ${statusColor}">${statusText}</td>
-                <td class="py-2 px-4 text-center flex justify-center gap-2">
-                    ${!isExchange ? `<button class="bg-indigo-100 text-indigo-700 hover:bg-indigo-200 px-2 py-1 rounded text-xs font-bold btn-view-tx" data-id="${tx.id}">View</button>` : ''}
-                    ${!isExchange ? `<button class="bg-blue-100 text-blue-700 hover:bg-blue-200 px-2 py-1 rounded text-xs font-bold btn-print-tx" data-id="${tx.id}">Print</button>` : ''}
-                    ${!entry.is_voided && !isExchange ? `<button class="bg-red-100 text-red-700 hover:bg-red-200 px-2 py-1 rounded text-xs font-bold btn-void-tx" data-id="${tx.id}">Void</button>` : ''}
-                </td>
-            </tr>
-            `;
-        }).join('');
+            // Filter entries
+            let filtered = entries.filter(entry => {
+                // Status filter
+                if (statusFilter === 'valid' && (entry.is_voided || entry.is_exchange)) return false;
+                if (statusFilter === 'exchange' && !entry.is_exchange) return false;
+                if (statusFilter === 'voided' && !entry.is_voided) return false;
 
-        tbody.querySelectorAll(".btn-view-tx").forEach(btn => {
-            btn.addEventListener("click", () => {
-                const tx = allTxs.find(t => t.id === btn.dataset.id);
-                if (tx) viewShiftTransactionDetails(tx);
+                // Search query filter
+                if (searchVal) {
+                    const idMatch = (entry.id || '').toLowerCase().includes(searchVal);
+                    const custMatch = (entry.customer || '').toLowerCase().includes(searchVal);
+                    const totalMatch = entry.total.toFixed(2).includes(searchVal);
+                    const moneyMatch = entry.moneyReceived.toFixed(2).includes(searchVal);
+                    if (!idMatch && !custMatch && !totalMatch && !moneyMatch) return false;
+                }
+
+                return true;
+            });
+
+            // Sort entries
+            filtered.sort((a, b) => {
+                let diff = 0;
+                if (currentSortKey === 'time') {
+                    diff = a.timestamp.getTime() - b.timestamp.getTime();
+                } else if (currentSortKey === 'money') {
+                    diff = a.moneyReceived - b.moneyReceived;
+                    if (diff === 0) diff = a.timestamp.getTime() - b.timestamp.getTime();
+                } else if (currentSortKey === 'total') {
+                    diff = a.total - b.total;
+                    if (diff === 0) diff = a.timestamp.getTime() - b.timestamp.getTime();
+                }
+                return currentSortDir === 'desc' ? -diff : diff;
+            });
+
+            // Update summary statistics
+            const count = filtered.length;
+            countBadge.textContent = `${count} ${count === 1 ? 'transaction' : 'transactions'}`;
+            countText.textContent = count;
+
+            const sumEntries = statusFilter === 'voided' ? filtered : filtered.filter(e => !e.is_voided);
+            const totalSum = sumEntries.reduce((sum, e) => sum + e.total, 0);
+            const moneySum = sumEntries.reduce((sum, e) => sum + e.moneyReceived, 0);
+
+            totalSumEl.textContent = `₱${totalSum.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+            moneySumEl.textContent = `₱${moneySum.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+            if (filtered.length === 0) {
+                const emptyMsg = entries.length === 0
+                    ? 'No transactions found for this shift.'
+                    : 'No transactions match your filter criteria.';
+                tbody.innerHTML = `<tr><td colspan="7" class="text-center py-8 text-gray-500 italic">${emptyMsg}</td></tr>`;
+                return;
+            }
+
+            tbody.innerHTML = filtered.map(entry => {
+                const tx = entry.data;
+                const isExchange = entry.is_exchange;
+                const statusColor = entry.is_voided
+                    ? 'text-red-700 bg-red-50 border-red-200'
+                    : (isExchange ? 'text-blue-700 bg-blue-50 border-blue-200' : 'text-emerald-700 bg-emerald-50 border-emerald-200');
+                const statusText = entry.is_voided ? 'Voided' : (isExchange ? 'Exchange' : 'Valid');
+
+                return `
+                <tr class="hover:bg-gray-50 transition ${entry.is_voided ? 'bg-red-50/60 opacity-80' : ''}">
+                    <td class="py-2.5 px-4 text-xs whitespace-nowrap">
+                        <div class="font-semibold text-gray-800">${entry.timestamp.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</div>
+                        <div class="text-[10px] text-gray-400">${entry.timestamp.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })}</div>
+                    </td>
+                    <td class="py-2.5 px-4 text-xs font-mono text-gray-500 whitespace-nowrap">${entry.id.slice(-12)}</td>
+                    <td class="py-2.5 px-4 text-sm text-gray-800 font-medium">${entry.customer}</td>
+                    <td class="py-2.5 px-4 text-right font-bold text-gray-800 font-mono whitespace-nowrap">₱${entry.total.toFixed(2)}</td>
+                    <td class="py-2.5 px-4 text-right font-bold text-emerald-600 font-mono whitespace-nowrap">₱${entry.moneyReceived.toFixed(2)}</td>
+                    <td class="py-2.5 px-4 text-center whitespace-nowrap">
+                        <span class="inline-block px-2 py-0.5 text-[10px] font-bold uppercase rounded border ${statusColor}">
+                            ${statusText}
+                        </span>
+                    </td>
+                    <td class="py-2.5 px-4 text-center whitespace-nowrap">
+                        <div class="flex justify-center gap-1.5">
+                            ${!isExchange ? `<button class="bg-indigo-100 text-indigo-700 hover:bg-indigo-200 px-2.5 py-1 rounded text-xs font-bold btn-view-tx transition" data-id="${tx.id}">View</button>` : ''}
+                            ${!isExchange ? `<button class="bg-blue-100 text-blue-700 hover:bg-blue-200 px-2.5 py-1 rounded text-xs font-bold btn-print-tx transition" data-id="${tx.id}">Print</button>` : ''}
+                            ${!entry.is_voided && !isExchange ? `<button class="bg-red-100 text-red-700 hover:bg-red-200 px-2.5 py-1 rounded text-xs font-bold btn-void-tx transition" data-id="${tx.id}">Void</button>` : ''}
+                        </div>
+                    </td>
+                </tr>
+                `;
+            }).join('');
+
+            // Bind actions
+            tbody.querySelectorAll(".btn-view-tx").forEach(btn => {
+                btn.addEventListener("click", () => {
+                    const tx = allTxs.find(t => t.id === btn.dataset.id);
+                    if (tx) viewShiftTransactionDetails(tx);
+                });
+            });
+
+            tbody.querySelectorAll(".btn-print-tx").forEach(btn => {
+                btn.addEventListener("click", async () => {
+                    const tx = allTxs.find(t => t.id === btn.dataset.id);
+                    if (tx) await printTransaction(tx, true);
+                });
+            });
+
+            tbody.querySelectorAll(".btn-void-tx").forEach(btn => {
+                btn.addEventListener("click", async () => {
+                    await voidShiftTransaction(btn.dataset.id, shift.id);
+                    closeModal();
+                    const updatedShift = await Repository.get('shifts', shift.id);
+                    if (onMutation) await onMutation();
+                    if (updatedShift) showShiftTransactions(updatedShift, onMutation); // Reopen
+                });
+            });
+        }
+
+        // Toolbar Events
+        sortSelect?.addEventListener("change", (e) => {
+            const [key, dir] = e.target.value.split('-');
+            currentSortKey = key;
+            currentSortDir = dir;
+            updateSortHeaders();
+            renderTable();
+        });
+
+        div.querySelectorAll("th[data-sort-key]").forEach(th => {
+            th.addEventListener("click", () => {
+                const key = th.dataset.sortKey;
+                if (currentSortKey === key) {
+                    currentSortDir = currentSortDir === 'desc' ? 'asc' : 'desc';
+                } else {
+                    currentSortKey = key;
+                    currentSortDir = 'desc';
+                }
+                if (sortSelect) sortSelect.value = `${currentSortKey}-${currentSortDir}`;
+                updateSortHeaders();
+                renderTable();
             });
         });
 
-        tbody.querySelectorAll(".btn-print-tx").forEach(btn => {
-            btn.addEventListener("click", async () => {
-                const tx = allTxs.find(t => t.id === btn.dataset.id);
-                if (tx) await printTransaction(tx, true);
-            });
+        filterStatusSelect?.addEventListener("change", () => {
+            renderTable();
         });
 
-        tbody.querySelectorAll(".btn-void-tx").forEach(btn => {
-            btn.addEventListener("click", async () => {
-                await voidShiftTransaction(btn.dataset.id, shift.id);
-                div.remove(); // Close to refresh
-                const updatedShift = await Repository.get('shifts', shift.id);
-                showShiftTransactions(updatedShift); // Reopen
-            });
+        searchInput?.addEventListener("input", () => {
+            if (searchInput.value.trim().length > 0) {
+                searchClearBtn?.classList.remove("hidden");
+            } else {
+                searchClearBtn?.classList.add("hidden");
+            }
+            renderTable();
         });
+
+        searchClearBtn?.addEventListener("click", () => {
+            if (searchInput) searchInput.value = "";
+            searchClearBtn?.classList.add("hidden");
+            searchInput?.focus();
+            renderTable();
+        });
+
+        // Initial Render
+        updateSortHeaders();
+        renderTable();
 
     } catch (error) {
         console.error("Error loading transactions:", error);
-        tbody.innerHTML = `<tr><td colspan="6" class="text-center py-4 text-red-500">Error loading data.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="7" class="text-center py-6 text-red-500 font-medium">Error loading transaction data.</td></tr>`;
+        countBadge.textContent = "Error";
     }
 }
 
@@ -2241,7 +2542,7 @@ function viewShiftTransactionDetails(tx) {
 
     const div = document.createElement("div");
     div.id = "modal-shift-tx-details";
-    div.className = "fixed inset-0 bg-gray-900 bg-opacity-70 flex items-center justify-center z-[60]";
+    div.className = "fixed inset-0 bg-gray-900 bg-opacity-70 flex items-center justify-center z-[70]";
 
     const itemsHtml = tx.items.map(item => `
         <tr class="border-b hover:bg-gray-50">
@@ -2299,8 +2600,8 @@ function viewShiftTransactionDetails(tx) {
                             <span class="font-mono">₱${(tx.total_amount || 0).toFixed(2)}</span>
                         </div>
                         <div class="flex justify-between text-gray-600 text-xs pt-2">
-                            <span>Amount Tendered:</span>
-                            <span class="font-mono font-bold">₱${(tx.amount_tendered || 0).toFixed(2)}</span>
+                            <span>Money Received:</span>
+                            <span class="font-mono font-bold">₱${((tx.amount_tendered !== undefined && tx.amount_tendered !== null && tx.amount_tendered !== '') ? Number(tx.amount_tendered) : Number(tx.total_amount || 0)).toFixed(2)}</span>
                         </div>
                         <div class="flex justify-between text-green-600 text-xs font-bold">
                             <span>Change:</span>

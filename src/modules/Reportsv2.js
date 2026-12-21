@@ -1,6 +1,20 @@
 import { dbPromise } from "../db.js";
 import { renderSidebar } from "../layout.js";
 import { SyncEngine } from "../services/SyncEngine.js";
+import { checkPermission } from "../auth.js";
+import {
+    getShiftFinancials,
+    showCashBreakdownModal,
+    showPrecountedModal,
+    showShiftExpensesModal,
+    showNonCashPaymentsModal,
+    showAdjustCashModal,
+    showShiftHistoryModal,
+    showRemittanceHistoryModal,
+    showShiftTransactions,
+    showXReport,
+    openEditShiftModal
+} from "./shift.js";
 
 const reportWorker = new Worker('src/workers/reportWorker.js', { type: 'module' });
 let reportResolve = null;
@@ -20,6 +34,7 @@ let generalReject = null;
 let lastShiftData = null; // Cache for navigation
 let shiftHistoryMode = 'daily'; // 'daily' | 'monthly'
 let selectedMonthKey = null; // null or 'YYYY-MM'
+let shiftDataDirty = false; // Refresh summary list on Back after mutations
 
 let exportResolve = null;
 let exportReject = null;
@@ -126,7 +141,7 @@ export async function loadReportsView() {
             
             <div class="flex items-center justify-center min-h-screen px-4 py-6">
                 <!-- Modal Panel: Fixed height, Flex Column -->
-                <div class="bg-white rounded-lg shadow-xl transform transition-all w-full max-w-7xl h-[90vh] flex flex-col">
+                <div class="bg-white rounded-lg shadow-xl transform transition-all w-full max-w-7xl h-[90vh] flex flex-col overflow-hidden">
                     
                     <!-- 1. Header (Fixed) -->
                     <div class="flex-none flex justify-between items-center bg-gray-50 px-6 py-4 border-b border-gray-200 rounded-t-lg">
@@ -259,12 +274,14 @@ async function openReportModal(report) {
     if (report.id === 'fin-shift-history' || report.id === 'fin-shift-reports') {
         shiftHistoryMode = 'daily';
         selectedMonthKey = null;
+        shiftDataDirty = false;
     }
 
     currentModalReportId = report.id;
     const modal = document.getElementById("report-modal");
     document.getElementById("report-modal-title").textContent = report.title;
     document.getElementById("report-modal-desc").textContent = report.desc;
+    document.getElementById("report-metrics-container").innerHTML = "";
     document.getElementById("report-modal-content").innerHTML = `
         <div class="flex justify-center items-center h-64">
             <div class="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
@@ -273,7 +290,20 @@ async function openReportModal(report) {
     modal.classList.remove("hidden");
 
     // Trigger generation
-    await generateReport(report.id);
+    try {
+        await generateReport(report.id);
+    } catch (error) {
+        console.error('[Reports] Failed to generate report:', error);
+        document.getElementById("report-metrics-container").innerHTML = "";
+        document.getElementById("report-modal-content").innerHTML = `
+            <div class="p-10 text-center text-red-600 space-y-3">
+                <p class="font-bold text-lg">Failed to load report</p>
+                <p class="text-sm text-gray-600">${error?.message || 'An unexpected error occurred.'}</p>
+                <button id="btn-retry-report" class="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-bold transition">Retry</button>
+            </div>
+        `;
+        document.getElementById("btn-retry-report")?.addEventListener("click", () => openReportModal(report));
+    }
 }
 
 async function generateReport(reportId) {
@@ -331,7 +361,7 @@ async function generateReport(reportId) {
         });
 
         // Check if we hit the limit
-        const hitLimit = transactions.length === limit || returns.length === limit || stockMovements.length === limit;
+        const hitLimit = transactions.length === limit || returns.length === limit || movements.length === limit;
         renderStockMovement(result.movements);
 
         if (hitLimit) {
@@ -1220,435 +1250,247 @@ function renderShiftReports(data) {
 }
 
 async function renderShiftDetail(shiftId) {
-    const shift = lastShiftData.shifts.find(s => s.id === shiftId);
-    if (!shift) return;
-
-    // Fetch full shift object from DB to get adjustments/remittances not fully in summary if needed
-    // But our worker payload 'shifts' was raw DB dump passed to worker logic, wait.
-    // In Reportsv2: `const shifts = await db.shifts.toArray();`
-    // Then worker processed it. `result.shifts` are lightweight mapped objects.
-    // They basically contain what we need, including `adjustment_count` and `remittance_total`, 
-    // but maybe not the actual arrays for the detail view?
-    // Checking worker: `shifts.map(s => ({ ... adjustment_count ... }))`
-    // Ah, the worker DOES NOT return the arrays.
-    // So we need to fetch the single shift from DB again or pass it.
-    // It's cleaner to fetch fresh from DB here.
-
-    // We can't access `db` variable easily if it's not in scope of this function?
-    // `db` is available in `Reportsv2.js` as imports usually? No, `Reportsv2.js` imports `dbPromise`.
-    // Wait, `loadReportsView` imports `dbPromise` as `db`.
-    // I need `db` here. 
-    // Let's assume `db` is available or I need to use the imported `dbPromise`.
-    // Actually, `Reportsv2.js` top-level code: `import { dbPromise as db } from '../db.js';` ?
-    // No, `Reportsv2.js` does NOT have top level imports shown in previous Steps... 
-    // Wait, let me check imports.
-    // Step 443 showed imports: `import { dbPromise as db } from '../db.js';`. OK.
-
-    const db = await dbPromise;
-    const fullShift = await db.shifts.get(shiftId);
-    if (!fullShift) {
-        alert("Shift not found");
-        return;
-    }
-
     const metricsContainer = document.getElementById("report-metrics-container");
     const contentContainer = document.getElementById("report-modal-content");
+    if (!metricsContainer || !contentContainer) return;
 
-    // Calculate Sales & Returns for Reconciliation
-    const startTime = new Date(fullShift.start_time);
-    const endTime = fullShift.end_time ? new Date(fullShift.end_time) : new Date();
-    const userEmailNormalized = (fullShift.user_id || "").trim().toLowerCase();
+    const cachedShift = lastShiftData?.shifts?.find(s => String(s.id) === String(shiftId));
+    const lookupId = cachedShift ? cachedShift.id : shiftId;
 
-    // Fetch transactions for this shift period (using JS filter for reliable date matching)
-    const allTransactions = await db.transactions.toArray();
-    const txs = allTransactions.filter(tx => {
-        const txTime = new Date(tx.timestamp);
-        return txTime >= startTime && txTime <= endTime;
-    });
-
-    // Initialize calculation variables
-    let calcSales = 0;
-    let calcExchange = 0;
-    const adjustments = fullShift.adjustments || [];
-
-    txs.forEach(tx => {
-        const txUserNormalized = (tx.user_email || "").trim().toLowerCase();
-        // Sales: Cash payments by this user
-        if (txUserNormalized === userEmailNormalized && !tx.is_voided) {
-            const pm = (tx.payment_method || 'Cash').toLowerCase();
-            if (pm === 'cash') {
-                calcSales += (parseFloat(tx.total_amount) || 0);
-            }
-        }
-
-        // Exchanges: Processed by this user (check array)
-        if (tx.exchanges && Array.isArray(tx.exchanges)) {
-            tx.exchanges.forEach(exch => {
-                const exchTime = new Date(exch.timestamp);
-                const exchUserNormalized = (exch.processed_by || "").trim().toLowerCase();
-                if (exchTime >= startTime && exchTime <= endTime && exchUserNormalized === userEmailNormalized) {
-                    const returned = (exch.returned || []).reduce((s, i) => s + (parseFloat(i.selling_price || 0) * (parseFloat(i.qty) || 1)), 0);
-                    const taken = (exch.taken || []).reduce((s, i) => s + (parseFloat(i.selling_price || 0) * (parseFloat(i.qty) || 1)), 0);
-                    calcExchange += (taken - returned);
-                }
-            });
-        }
-    });
-
-    const netAdjustments = (fullShift.adjustments || []).reduce((sum, a) => sum + (parseFloat(a.amount) || 0), 0);
-    const remittances = fullShift.remittances || [];
-    const totalRemittances = remittances.reduce((sum, r) => sum + (parseFloat(r.amount) || 0), 0);
-    const expenses = fullShift.closing_receipts || [];
-    const totalExpenses = expenses.reduce((sum, r) => sum + (parseFloat(r.amount) || 0), 0);
-
-    const grossAccountability = (parseFloat(fullShift.opening_cash) || 0) + calcSales + calcExchange + netAdjustments;
-    const expectedInDrawer = grossAccountability - totalRemittances - totalExpenses;
-
-    // Detail Header (in Metrics Area)
+    // Show immediate loading state inside scrollable content while keeping Back navigation available
     metricsContainer.innerHTML = `
         <div class="p-4 bg-gray-50 border-b border-gray-200 flex justify-between items-center">
-            <div class="flex gap-2">
-                <button id="btn-back-shifts" class="flex items-center text-gray-600 hover:text-blue-600 transition font-medium px-3 py-1 rounded hover:bg-white border border-transparent hover:border-gray-200">
-                    <svg class="w-5 h-5 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18"></path></svg>
-                    Back to List
-                </button>
-            </div>
-            <div class="text-right">
-                <div class="text-sm text-gray-500">Shift ID: <span class="font-mono text-xs">${fullShift.id.slice(0, 8)}...</span></div>
-                <div class="font-bold text-gray-800">${new Date(fullShift.start_time).toLocaleString()}</div>
-            </div>
+            <button id="btn-back-shifts" class="flex items-center text-gray-600 hover:text-blue-600 transition font-medium px-3 py-1.5 rounded hover:bg-white border border-transparent hover:border-gray-200">
+                <svg class="w-5 h-5 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18"></path></svg>
+                Back to List
+            </button>
+            <div class="text-sm text-gray-500">Loading shift details...</div>
         </div>
-        
-        <div class="mb-6">
-            <div class="text-sm text-gray-500">Start Time</div>
-            <div class="font-medium text-gray-800">${new Date(fullShift.start_time).toLocaleString()}</div>
-            <div class="text-sm text-gray-500 mt-2">End Time</div>
-            <div class="font-medium text-gray-800">${fullShift.end_time ? new Date(fullShift.end_time).toLocaleString() : 'Active'}</div>
-        </div>
-
-        <div class="overflow-x-auto mb-6">
-            <table class="w-full text-sm border-collapse border border-gray-200">
-                <tbody>
-                    <tr class="bg-gray-50 border-b">
-                        <td class="border p-2 font-bold text-gray-600 w-1/2">Opening Cash</td>
-                        <td class="border p-2 text-right font-bold text-gray-800">₱${(parseFloat(fullShift.opening_cash) || 0).toFixed(2)}</td>
-                    </tr>
-                    <tr class="bg-white border-b hover:bg-blue-50 cursor-pointer transition-colors" id="row-report-cash-count">
-                        <td class="border p-2 font-bold text-gray-600 w-1/2 flex items-center justify-between">
-                            <span>Cash Count</span>
-                            <svg class="w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"></path></svg>
-                        </td>
-                        <td class="border p-2 text-right font-bold text-blue-600">₱${(parseFloat(fullShift.closing_cash) || 0).toFixed(2)}</td>
-                    </tr>
-                    <tr class="bg-gray-50 border-b hover:bg-blue-50 cursor-pointer transition-colors" id="row-report-precounted">
-                        <td class="border p-2 font-bold text-gray-600 w-1/2 flex items-center justify-between">
-                            <span>Precounted Money</span>
-                             <svg class="w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"></path></svg>
-                        </td>
-                        <td class="border p-2 text-right font-bold text-gray-800">₱${((parseFloat(fullShift.precounted_bills) || 0) + (parseFloat(fullShift.precounted_coins) || 0)).toFixed(2)}</td>
-                    </tr>
-                    <tr class="bg-white border-b">
-                        <td class="border p-2 font-bold text-gray-600 w-1/2">Cashout</td>
-                        <td class="border p-2 text-right font-bold text-purple-600">₱${totalRemittances.toFixed(2)}</td>
-                    </tr>
-                    <tr class="bg-gray-50 border-b">
-                        <td class="border p-2 font-bold text-gray-600 w-1/2">Expenses</td>
-                        <td class="border p-2 text-right font-bold text-red-600">₱${totalExpenses.toFixed(2)}</td>
-                    </tr>
-                </tbody>
-            </table>
-        </div>
-
-        <div class="mb-6 p-4 ${(((parseFloat(fullShift.closing_cash) || 0) + totalRemittances + totalExpenses) - grossAccountability) < 0 ? "text-red-600 bg-red-50" : "text-gray-600 bg-gray-50"} rounded border border-opacity-20 flex justify-between items-center">
-            <span class="font-bold text-sm uppercase">Variance</span>
-            <span class="text-2xl font-bold">₱${(((parseFloat(fullShift.closing_cash) || 0) + totalRemittances + totalExpenses) - grossAccountability).toFixed(2)}</span>
+    `;
+    contentContainer.innerHTML = `
+        <div class="flex justify-center items-center h-48">
+            <div class="animate-spin rounded-full h-10 w-10 border-b-2 border-blue-600"></div>
         </div>
     `;
 
-    contentContainer.innerHTML += `
-        <div class="flex flex-col gap-3 mb-6">
-            <h4 class="font-bold text-gray-700 border-b pb-2 mb-2">Actions</h4>
-            <div class="grid grid-cols-2 gap-3">
-                <button id="btn-detail-transactions" class="bg-teal-50 text-teal-700 hover:bg-teal-100 border border-teal-200 py-2 rounded font-bold text-sm transition">Transactions</button>
-                <button id="btn-detail-history" class="bg-gray-50 text-gray-700 hover:bg-gray-100 border border-gray-200 py-2 rounded font-bold text-sm transition">View Adjustments & Remittances</button>
-            </div>
-        </div>
-    `;
+    const bindBackButton = () => {
+        document.getElementById("btn-back-shifts")?.addEventListener("click", async () => {
+            if (shiftDataDirty && currentModalReportId) {
+                shiftDataDirty = false;
+                contentContainer.innerHTML = `
+                    <div class="flex justify-center items-center h-48">
+                        <div class="animate-spin rounded-full h-10 w-10 border-b-2 border-blue-600"></div>
+                    </div>
+                `;
+                try {
+                    await generateReport(currentModalReportId);
+                } catch (err) {
+                    console.error('[Reports] Failed to refresh shifts:', err);
+                    if (lastShiftData) renderShiftReports(lastShiftData);
+                }
+            } else if (lastShiftData) {
+                renderShiftReports(lastShiftData);
+            }
+        });
+    };
+    bindBackButton();
 
-    // Detail Body (Adjustments & Remittances) -> Hidden initially just like Shifts
-    contentContainer.innerHTML += `
-        <div id="report-shift-details-history" class="hidden space-y-6">
-            <!--Adjustments -->
-            <div class="border rounded-lg overflow-hidden">
-                <div class="bg-gray-100 px-4 py-2 font-bold text-sm text-gray-700">Cash Adjustments</div>
-                ${adjustments.length === 0 ? '<div class="p-4 text-center text-gray-500 text-sm">No adjustments.</div>' : `
-                <table class="min-w-full text-sm">
-                    <thead class="bg-gray-50">
-                        <tr>
-                            <th class="py-2 px-4 text-left font-medium text-gray-500">Time</th>
-                            <th class="py-2 px-4 text-left font-medium text-gray-500">Reason</th>
-                            <th class="py-2 px-4 text-left font-medium text-gray-500">User</th>
-                            <th class="py-2 px-4 text-right font-medium text-gray-500">Amount</th>
-                        </tr>
-                    </thead>
-                    <tbody class="divide-y divide-gray-100">
-                        ${adjustments.map(a => `
-                            <tr>
-                                <td class="py-2 px-4 text-gray-600">${new Date(a.timestamp).toLocaleTimeString()}</td>
-                                <td class="py-2 px-4 text-gray-800">${a.reason}</td>
-                                <td class="py-2 px-4 text-gray-500">${a.user}</td>
-                                <td class="py-2 px-4 text-right font-bold ${a.amount >= 0 ? 'text-green-600' : 'text-red-600'}">₱${Math.abs(a.amount).toFixed(2)}</td>
-                            </tr>
-                        `).join('')}
-                    </tbody>
-                </table>
-                `}
-            </div>
-
-            <!--Remittances -->
-             <div class="border rounded-lg overflow-hidden">
-                <div class="bg-gray-100 px-4 py-2 font-bold text-sm text-gray-700">Remittances (Cash Out)</div>
-                ${remittances.length === 0 ? '<div class="p-4 text-center text-gray-500 text-sm">No remittances.</div>' : `
-                <table class="min-w-full text-sm">
-                    <thead class="bg-gray-50">
-                        <tr>
-                            <th class="py-2 px-4 text-left font-medium text-gray-500">Time</th>
-                            <th class="py-2 px-4 text-left font-medium text-gray-500">Reason</th>
-                            <th class="py-2 px-4 text-left font-medium text-gray-500">User</th>
-                            <th class="py-2 px-4 text-right font-medium text-gray-500">Amount</th>
-                        </tr>
-                    </thead>
-                    <tbody class="divide-y divide-gray-100">
-                        ${remittances.map(r => `
-                            <tr>
-                                <td class="py-2 px-4 text-gray-600">${new Date(r.timestamp).toLocaleTimeString()}</td>
-                                <td class="py-2 px-4 text-gray-800">${r.reason}</td>
-                                <td class="py-2 px-4 text-gray-500">${r.user}</td>
-                                <td class="py-2 px-4 text-right font-bold text-purple-600">₱${r.amount.toFixed(2)}</td>
-                            </tr>
-                        `).join('')}
-                    </tbody>
-                </table>
-                `}
-            </div>
-            
-            <!--Receipts / Expenses Scan if any-->
-        ${(fullShift.closing_receipts && fullShift.closing_receipts.length > 0) ? `
-             <div class="border rounded-lg overflow-hidden">
-                <div class="bg-gray-100 px-4 py-2 font-bold text-sm text-gray-700">Closing Expenses</div>
-                <table class="min-w-full text-sm">
-                    <tbody class="divide-y divide-gray-100">
-                         ${fullShift.closing_receipts.map(r => `
-                            <tr>
-                                <td class="py-2 px-4 text-gray-800">${r.description || 'Expense'}</td>
-                                <td class="py-2 px-4 text-right font-bold text-gray-800">₱${(r.amount || 0).toFixed(2)}</td>
-                            </tr>
-                        `).join('')}
-                    </tbody>
-                </table>
-             </div>
-             ` : ''
+    try {
+        const db = await dbPromise;
+        let fullShift = await db.shifts.get(lookupId);
+        if (!fullShift && typeof lookupId === 'string' && /^\d+$/.test(lookupId)) {
+            fullShift = await db.shifts.get(Number(lookupId));
+        }
+        if (!fullShift) {
+            contentContainer.innerHTML = `<div class="p-10 text-center text-red-500 font-medium">Shift not found.</div>`;
+            return;
         }
 
-        </div>
+        const isClosed = fullShift.status === 'closed';
+        const financials = await getShiftFinancials(fullShift);
+        const expected = financials.expected_in_drawer;
+        const variance = isClosed ? ((parseFloat(fullShift.closing_cash) || 0) - expected) : 0;
+        const varianceClass = variance < 0
+            ? "text-red-600 bg-red-50 border-red-200"
+            : (variance > 0 ? "text-green-600 bg-green-50 border-green-200" : "text-gray-600 bg-gray-50 border-gray-200");
+        const canAdjust = checkPermission("shifts", "write");
+        const shortId = String(fullShift.id ?? '').slice(0, 8);
+
+        // Compact Sticky Header Bar in Metrics Area
+        metricsContainer.innerHTML = `
+            <div class="px-6 py-3 bg-gray-50 border-b border-gray-200 flex flex-wrap justify-between items-center gap-3">
+                <div class="flex items-center gap-3">
+                    <button id="btn-back-shifts" class="flex items-center text-gray-600 hover:text-blue-600 transition font-medium px-3 py-1.5 rounded hover:bg-white border border-gray-200 bg-white shadow-sm text-sm">
+                        <svg class="w-4 h-4 mr-1.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18"></path></svg>
+                        Back to List
+                    </button>
+                    <span class="${fullShift.status === 'open' ? 'bg-green-200 text-green-800' : 'bg-gray-200 text-gray-800'} px-3 py-1 rounded-full text-xs uppercase font-bold tracking-wide">${fullShift.status || 'unknown'}</span>
+                    ${fullShift.forced_closed ? '<span class="bg-red-100 text-red-600 px-2 py-1 rounded-full text-xs uppercase font-bold border border-red-200">Forced</span>' : ''}
+                </div>
+                <div class="text-right">
+                    <div class="text-xs text-gray-500">
+                        Cashier: <span class="font-semibold text-gray-700">${fullShift.user_id || '-'}</span>
+                        <span class="mx-1.5 text-gray-300">|</span>
+                        Shift ID: <span class="font-mono">${shortId}${String(fullShift.id ?? '').length > 8 ? '...' : ''}</span>
+                    </div>
+                    <div class="text-sm font-bold text-gray-800">${new Date(fullShift.start_time).toLocaleString()}</div>
+                </div>
+            </div>
+        `;
+        bindBackButton();
+
+        // Scrollable Full Parity Shift Detail Body
+        contentContainer.innerHTML = `
+            <div class="max-w-3xl mx-auto">
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-6">
+                    <div class="p-3 bg-gray-50 rounded-lg border border-gray-200">
+                        <div class="text-xs font-bold uppercase text-gray-500">Start Time</div>
+                        <div class="font-medium text-gray-800 mt-1">${new Date(fullShift.start_time).toLocaleString()}</div>
+                    </div>
+                    <div class="p-3 bg-gray-50 rounded-lg border border-gray-200">
+                        <div class="text-xs font-bold uppercase text-gray-500">End Time</div>
+                        <div class="font-medium text-gray-800 mt-1">${fullShift.end_time ? new Date(fullShift.end_time).toLocaleString() : 'Active'}</div>
+                    </div>
+                </div>
+
+                <div class="overflow-x-auto mb-6 rounded-lg border border-gray-200">
+                    <table class="w-full text-sm border-collapse">
+                        <tbody>
+                            <tr class="bg-gray-50 border-b">
+                                <td class="border-r p-3 font-bold text-gray-600 w-1/2">Opening Cash</td>
+                                <td class="p-3 text-right font-bold font-mono text-gray-800">₱${(parseFloat(fullShift.opening_cash) || 0).toFixed(2)}</td>
+                            </tr>
+                            <tr class="bg-white border-b hover:bg-blue-50 cursor-pointer transition-colors" id="row-report-cash-count">
+                                <td class="border-r p-3 font-bold text-gray-600 w-1/2">
+                                    <div class="flex items-center justify-between">
+                                        <span>Cash Count</span>
+                                        <svg class="w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"></path></svg>
+                                    </div>
+                                </td>
+                                <td class="p-3 text-right font-bold font-mono text-blue-600">₱${(parseFloat(fullShift.closing_cash) || 0).toFixed(2)}</td>
+                            </tr>
+                            <tr class="bg-gray-50 border-b hover:bg-blue-50 cursor-pointer transition-colors" id="row-report-precounted">
+                                <td class="border-r p-3 font-bold text-gray-600 w-1/2">
+                                    <div class="flex items-center justify-between">
+                                        <span>Precounted Money</span>
+                                        <svg class="w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"></path></svg>
+                                    </div>
+                                </td>
+                                <td class="p-3 text-right font-bold font-mono text-gray-800">₱${((parseFloat(fullShift.precounted_bills) || 0) + (parseFloat(fullShift.precounted_coins) || 0)).toFixed(2)}</td>
+                            </tr>
+                            <tr class="bg-white border-b hover:bg-purple-50 cursor-pointer transition-colors" id="row-report-cashout">
+                                <td class="border-r p-3 font-bold text-gray-600 w-1/2">
+                                    <div class="flex items-center justify-between">
+                                        <span>Cashout</span>
+                                        <svg class="w-4 h-4 text-purple-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"></path></svg>
+                                    </div>
+                                </td>
+                                <td class="p-3 text-right font-bold font-mono text-purple-600">₱${financials.remittances.toFixed(2)}</td>
+                            </tr>
+                            <tr class="bg-gray-50 border-b hover:bg-blue-50 cursor-pointer transition-colors" id="row-report-expenses">
+                                <td class="border-r p-3 font-bold text-gray-600 w-1/2">
+                                    <div class="flex items-center justify-between">
+                                        <span>Expenses</span>
+                                        <svg class="w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"></path></svg>
+                                    </div>
+                                </td>
+                                <td class="p-3 text-right font-bold font-mono text-red-600">₱${financials.expenses.toFixed(2)}</td>
+                            </tr>
+                            <tr class="bg-white border-b hover:bg-teal-50 cursor-pointer transition-colors" id="row-report-non-cash">
+                                <td class="border-r p-3 font-bold text-gray-600 w-1/2">
+                                    <div class="flex items-center justify-between">
+                                        <span>Non-Cash Payments</span>
+                                        <svg class="w-4 h-4 text-teal-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"></path></svg>
+                                    </div>
+                                </td>
+                                <td class="p-3 text-right font-bold font-mono text-teal-600">₱${(financials.non_cash || 0).toFixed(2)}</td>
+                            </tr>
+                            <tr class="bg-gray-50 border-b">
+                                <td class="border-r p-3 font-bold text-gray-600 w-1/2">Expected in Drawer</td>
+                                <td class="p-3 text-right font-bold font-mono text-gray-800">₱${expected.toFixed(2)}</td>
+                            </tr>
+                            ${isClosed ? `
+                            <tr class="bg-white hover:bg-blue-50 cursor-pointer transition-colors" id="row-report-total-tx">
+                                <td class="border-r p-3 font-bold text-gray-600 w-1/2">
+                                    <div class="flex items-center justify-between">
+                                        <span>Total Transactions Accepted</span>
+                                        <svg class="w-4 h-4 text-blue-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"></path></svg>
+                                    </div>
+                                </td>
+                                <td class="p-3 text-right font-bold font-mono text-blue-800">
+                                    <span class="text-xs text-gray-500 font-sans font-normal mr-1.5">(${financials.total_transactions_count || 0} txs)</span>₱${(financials.total_transactions_amount || 0).toFixed(2)}
+                                </td>
+                            </tr>
+                            ` : ''}
+                        </tbody>
+                    </table>
+                </div>
+
+                <div class="mb-6 p-4 ${varianceClass} rounded-lg border flex justify-between items-center">
+                    <span class="font-bold text-sm uppercase">Variance</span>
+                    <span class="text-2xl font-bold font-mono">${isClosed ? `₱${variance.toFixed(2)}` : '-'}</span>
+                </div>
+
+                <div class="flex flex-col gap-3">
+                    <h4 class="font-bold text-gray-700 border-b pb-2">Actions</h4>
+                    <div class="grid grid-cols-2 gap-3">
+                        ${canAdjust ? `<button id="btn-report-detail-adjust" class="bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200 py-2.5 rounded-lg font-bold text-sm transition">Adjust Cash</button>` : ''}
+                        <button id="btn-report-detail-remit" class="bg-purple-50 text-purple-700 hover:bg-purple-100 border border-purple-200 py-2.5 rounded-lg font-bold text-sm transition">Remit Cash</button>
+                        <button id="btn-report-detail-history" class="bg-gray-50 text-gray-700 hover:bg-gray-100 border border-gray-200 py-2.5 rounded-lg font-bold text-sm transition">View History</button>
+                        <button id="btn-report-detail-transactions" class="bg-teal-50 text-teal-700 hover:bg-teal-100 border border-teal-200 py-2.5 rounded-lg font-bold text-sm transition">Transactions</button>
+                        ${fullShift.status === 'open' ? `<button id="btn-report-detail-xreport" class="bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200 py-2.5 rounded-lg font-bold text-sm transition">X-Report</button>` : ''}
+                        ${isClosed && canAdjust ? `<button id="btn-report-detail-edit-shift" class="bg-amber-50 text-amber-700 hover:bg-amber-100 border border-amber-200 py-2.5 rounded-lg font-bold text-sm transition flex items-center justify-center gap-1.5 col-span-2">
+                            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"></path></svg>
+                            Edit Shift
+                        </button>` : ''}
+                    </div>
+                </div>
+            </div>
         `;
 
-    document.getElementById("btn-back-shifts").addEventListener("click", () => {
-        renderShiftReports(lastShiftData);
-    });
-    document.getElementById("btn-detail-transactions")?.addEventListener("click", () => showShiftTransactions(fullShift));
-    document.getElementById("btn-detail-history")?.addEventListener("click", () => {
-        const historyDiv = document.getElementById("report-shift-details-history");
-        historyDiv.classList.toggle("hidden");
-    });
-    document.getElementById("row-report-cash-count")?.addEventListener("click", () => showReportCashBreakdownModal(fullShift));
-    document.getElementById("row-report-precounted")?.addEventListener("click", () => showReportPrecountedModal(fullShift));
-}
+        const refreshShiftDetail = async () => {
+            shiftDataDirty = true;
+            await renderShiftDetail(fullShift.id);
+        };
 
-function showReportCashBreakdownModal(shift) {
-    const breakdown = shift.cash_breakdown || {};
-    const hasData = Object.keys(breakdown).length > 0;
-
-    const div = document.createElement("div");
-    div.className = "fixed inset-0 bg-gray-900 bg-opacity-75 flex items-center justify-center z-[70]";
-
-    const denoms = Object.keys(breakdown).sort((a, b) => parseFloat(b) - parseFloat(a));
-
-    const rows = denoms.map(denom => `
-        <div class="flex justify-between border-b py-2 last:border-0">
-            <div class="font-bold text-gray-700">₱${denom}</div>
-            <div class="text-gray-900 mx-2">x ${breakdown[denom]}</div>
-            <div class="font-bold text-gray-900">₱${(parseFloat(denom) * breakdown[denom]).toLocaleString()}</div>
-        </div>
-        `).join("");
-
-    div.innerHTML = `
-        </div>
-        `;
-    document.body.appendChild(div);
-}
-
-function showReportPrecountedModal(shift) {
-    const bills = parseFloat(shift.precounted_bills) || 0;
-    const coins = parseFloat(shift.precounted_coins) || 0;
-
-    const div = document.createElement("div");
-    div.className = "fixed inset-0 bg-gray-900 bg-opacity-75 flex items-center justify-center z-[70]";
-    div.innerHTML = `
-        </div>
-        `;
-    document.body.appendChild(div);
-}
-
-// --- Drill Down Views ---
-
-async function showShiftTransactions(shift) {
-    const db = await dbPromise;
-    const startTime = new Date(shift.start_time);
-    const endTime = shift.end_time ? new Date(shift.end_time) : new Date();
-    const userEmailNormalized = (shift.user_id || "").trim().toLowerCase();
-
-    // Fetch transactions for this shift (using JS filter for reliable date matching)
-    const allTransactions = await db.transactions.toArray();
-    const txs = allTransactions.filter(tx => {
-        const txTime = new Date(tx.timestamp);
-        return txTime >= startTime && txTime <= endTime;
-    });
-
-    // Filter to user with normalized comparison
-    const userTxs = txs.filter(t => {
-        const txUserNormalized = (t.user_email || "").trim().toLowerCase();
-        return txUserNormalized === userEmailNormalized && !t.is_voided;
-    });
-
-    const contentContainer = document.getElementById("report-modal-content");
-    const metricsContainer = document.getElementById("report-metrics-container");
-
-    // Update Header for context
-    metricsContainer.innerHTML = `
-        </div>
-        `;
-
-    document.getElementById("btn-back-shift-detail").addEventListener("click", () => renderShiftDetail(shift.id));
-
-    if (userTxs.length === 0) {
-        contentContainer.innerHTML = `<div class="p-10 text-center text-gray-500"> No transactions found for this shift.</div>`;
-        return;
-    }
-
-    contentContainer.innerHTML = `
-        <div class="overflow-hidden border border-gray-200 rounded-lg">
-            <table class="min-w-full bg-white">
-                <thead class="bg-gray-50 border-b border-gray-200">
-                    <tr>
-                        <th class="py-2 px-4 text-left text-xs font-semibold text-gray-600 uppercase">Time</th>
-                        <th class="py-2 px-4 text-left text-xs font-semibold text-gray-600 uppercase">Type</th>
-                        <th class="py-2 px-4 text-center text-xs font-semibold text-gray-600 uppercase">Method</th>
-                        <th class="py-2 px-4 text-right text-xs font-semibold text-gray-600 uppercase">Total</th>
-                        <th class="py-2 px-4 text-right text-xs font-semibold text-gray-600 uppercase"></th>
-                    </tr>
-                </thead>
-                <tbody class="text-sm divide-y divide-gray-100">
-                    ${userTxs.map(tx => `
-                        <tr class="hover:bg-blue-50 cursor-pointer transition-colors tx-row" data-id="${tx.id}">
-                            <td class="py-3 px-4 text-gray-700 whitespace-nowrap">${new Date(tx.timestamp).toLocaleTimeString()}</td>
-                            <td class="py-3 px-4">
-                                <span class="bg-blue-100 text-blue-800 text-[10px] px-2 py-1 rounded-full font-bold">SALE</span>
-                            </td>
-                            <td class="py-3 px-4 text-center text-gray-600 text-xs">${tx.payment_method || 'Cash'}</td>
-                            <td class="py-3 px-4 text-right font-bold text-gray-800">₱${(tx.total_amount || 0).toFixed(2)}</td>
-                             <td class="py-3 px-4 text-right text-gray-400">→</td>
-                        </tr>
-                    `).join('')}
-                </tbody>
-            </table>
-        </div>
-        `;
-
-    contentContainer.querySelectorAll('.tx-row').forEach(row => {
-        row.addEventListener('click', () => {
-            const tx = userTxs.find(t => t.id == row.dataset.id); // Loose select for ID
-            if (tx) showTransactionDetails(tx, shift);
+        // Bind Action Buttons
+        if (canAdjust) {
+            document.getElementById("btn-report-detail-adjust")?.addEventListener("click", () => {
+                showAdjustCashModal(fullShift.id, refreshShiftDetail);
+            });
+        }
+        document.getElementById("btn-report-detail-remit")?.addEventListener("click", () => {
+            showRemittanceHistoryModal(fullShift, refreshShiftDetail);
         });
-    });
-}
+        document.getElementById("btn-report-detail-history")?.addEventListener("click", () => {
+            showShiftHistoryModal(fullShift.adjustments || []);
+        });
+        document.getElementById("btn-report-detail-transactions")?.addEventListener("click", () => {
+            showShiftTransactions(fullShift, refreshShiftDetail);
+        });
+        document.getElementById("btn-report-detail-xreport")?.addEventListener("click", () => {
+            showXReport(fullShift);
+        });
+        document.getElementById("btn-report-detail-edit-shift")?.addEventListener("click", () => {
+            openEditShiftModal(fullShift, refreshShiftDetail);
+        });
 
-function showTransactionDetails(tx, shift) {
-    const contentContainer = document.getElementById("report-modal-content");
-    const metricsContainer = document.getElementById("report-metrics-container");
-
-    // Update Header
-    metricsContainer.innerHTML = `
-        < div class="p-4 bg-gray-50 border-b border-gray-200 flex justify-between items-center" >
-             <button id="btn-back-tx-list" class="flex items-center text-gray-600 hover:text-blue-600 transition font-medium">
-                <svg class="w-5 h-5 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18"></path></svg>
-                Back to Transactions
-            </button>
-            <div class="text-right">
-                <div class="text-xs text-gray-500">Transaction ID</div>
-                <div class="font-mono text-sm font-bold text-gray-800">#${tx.id}</div>
+        // Bind Clickable Rows
+        document.getElementById("row-report-cash-count")?.addEventListener("click", () => showCashBreakdownModal(fullShift));
+        document.getElementById("row-report-precounted")?.addEventListener("click", () => showPrecountedModal(fullShift));
+        document.getElementById("row-report-cashout")?.addEventListener("click", () => showRemittanceHistoryModal(fullShift, refreshShiftDetail));
+        document.getElementById("row-report-expenses")?.addEventListener("click", () => showShiftExpensesModal(fullShift));
+        document.getElementById("row-report-non-cash")?.addEventListener("click", () => showNonCashPaymentsModal(fullShift));
+        document.getElementById("row-report-total-tx")?.addEventListener("click", () => showShiftTransactions(fullShift, refreshShiftDetail));
+    } catch (error) {
+        console.error('[Reports] Error loading shift detail:', error);
+        contentContainer.innerHTML = `
+            <div class="p-10 text-center text-red-600 space-y-2">
+                <p class="font-bold">Error loading shift details</p>
+                <p class="text-sm text-gray-600">${error?.message || 'An unexpected error occurred.'}</p>
             </div>
-        </div >
         `;
-
-    document.getElementById("btn-back-tx-list").addEventListener("click", () => showShiftTransactions(shift));
-
-    const items = tx.items || [];
-
-    contentContainer.innerHTML = `
-        < div class="p-4 bg-white rounded-lg border shadow-sm max-w-2xl mx-auto mt-4" >
-            <div class="flex justify-between items-center mb-4 border-b pb-4">
-                <div>
-                    <div class="text-sm text-gray-500">Date</div>
-                    <div class="font-bold">${new Date(tx.timestamp).toLocaleString()}</div>
-                </div>
-                 <div class="text-right">
-                    <div class="text-sm text-gray-500">Payment</div>
-                    <div class="font-bold text-blue-600 uppercase">${tx.payment_method || 'Cash'}</div>
-                </div>
-            </div>
-
-            <table class="min-w-full text-sm mb-6">
-                <thead class="bg-gray-50">
-                    <tr>
-                        <th class="py-2 px-3 text-left font-medium text-gray-600">Item</th>
-                        <th class="py-2 px-3 text-center font-medium text-gray-600">Qty</th>
-                        <th class="py-2 px-3 text-right font-medium text-gray-600">Price</th>
-                        <th class="py-2 px-3 text-right font-medium text-gray-600">Total</th>
-                    </tr>
-                </thead>
-                <tbody class="divide-y divide-gray-100">
-                    ${items.map(item => `
-                        <tr>
-                            <td class="py-2 px-3 text-gray-800">
-                                <div class="font-medium">${item.name}</div>
-                                <div class="text-[10px] text-gray-500">${item.barcode || ''}</div>
-                            </td>
-                            <td class="py-2 px-3 text-center text-gray-600">x${item.qty}</td>
-                            <td class="py-2 px-3 text-right text-gray-600">₱${item.price.toFixed(2)}</td>
-                            <td class="py-2 px-3 text-right font-bold text-gray-800">₱${(item.price * item.qty).toFixed(2)}</td>
-                        </tr>
-                    `).join('')}
-                </tbody>
-                <tfoot class="border-t border-gray-200">
-                    <tr>
-                        <td colspan="3" class="py-3 px-3 text-right font-bold text-gray-600">Total</td>
-                        <td class="py-3 px-3 text-right font-bold text-xl text-blue-700">₱${(tx.total_amount || 0).toFixed(2)}</td>
-                    </tr>
-                     ${tx.cash_received ? `
-                    <tr>
-                        <td colspan="3" class="py-1 px-3 text-right text-gray-500 text-xs">Cash Tendered</td>
-                        <td class="py-1 px-3 text-right text-gray-600 text-xs">₱${tx.cash_received.toFixed(2)}</td>
-                    </tr>
-                    <tr>
-                        <td colspan="3" class="py-1 px-3 text-right text-gray-500 text-xs">Change</td>
-                        <td class="py-1 px-3 text-right text-gray-600 text-xs">₱${(tx.change || 0).toFixed(2)}</td>
-                    </tr>
-                    ` : ''}
-                </tfoot>
-            </table>
-        </div >
-        `;
+    }
 }
 
 function renderStockMovement(movements) {
@@ -1660,7 +1502,7 @@ function renderStockMovement(movements) {
     contentContainer.innerHTML = "";
 
     if (!movements || movements.length === 0) {
-        contentContainer.innerHTML = `< div class="p-10 text-center text-gray-500" > No movements found for this period.</div > `;
+        contentContainer.innerHTML = `<div class="p-10 text-center text-gray-500">No movements found for this period.</div>`;
         return;
     }
 
@@ -1670,7 +1512,7 @@ function renderStockMovement(movements) {
     // So we just set the main table here.
 
     contentContainer.innerHTML = `
-        < div class="overflow-hidden border border-gray-200 rounded-lg" >
+        <div class="overflow-hidden border border-gray-200 rounded-lg">
             <table class="min-w-full bg-white">
                 <thead class="bg-gray-50 border-b border-gray-200">
                     <tr>
@@ -1700,8 +1542,8 @@ function renderStockMovement(movements) {
                     `).join('')}
                 </tbody>
             </table>
-        </div >
-        `;
+        </div>
+    `;
 }
 
 function closeReportModal() {
@@ -1855,12 +1697,12 @@ function renderInventoryValuation(items, suppliers = []) {
 
         // This is a bit manual, but robust enough
         if (key === 'chartGroupBy') {
-            document.getElementById('iv-chart-grp-cat').className = `px - 3 py - 1 rounded - md font - medium transition - colors ${val === 'category' ? 'bg-white shadow text-blue-600' : 'text-gray-600 hover:text-gray-900'} `;
-            document.getElementById('iv-chart-grp-sup').className = `px - 3 py - 1 rounded - md font - medium transition - colors ${val === 'supplier' ? 'bg-white shadow text-blue-600' : 'text-gray-600 hover:text-gray-900'} `;
+            document.getElementById('iv-chart-grp-cat').className = `px-3 py-1 rounded-md font-medium transition-colors ${val === 'category' ? 'bg-white shadow text-blue-600' : 'text-gray-600 hover:text-gray-900'}`;
+            document.getElementById('iv-chart-grp-sup').className = `px-3 py-1 rounded-md font-medium transition-colors ${val === 'supplier' ? 'bg-white shadow text-blue-600' : 'text-gray-600 hover:text-gray-900'}`;
         }
         if (key === 'chartMetric') {
-            document.getElementById('iv-chart-met-qty').className = `px - 3 py - 1 rounded - md font - medium transition - colors ${val === 'qty' ? 'bg-white shadow text-blue-600' : 'text-gray-600 hover:text-gray-900'} `;
-            document.getElementById('iv-chart-met-val').className = `px - 3 py - 1 rounded - md font - medium transition - colors ${val === 'value' ? 'bg-white shadow text-blue-600' : 'text-gray-600 hover:text-gray-900'} `;
+            document.getElementById('iv-chart-met-qty').className = `px-3 py-1 rounded-md font-medium transition-colors ${val === 'qty' ? 'bg-white shadow text-blue-600' : 'text-gray-600 hover:text-gray-900'}`;
+            document.getElementById('iv-chart-met-val').className = `px-3 py-1 rounded-md font-medium transition-colors ${val === 'value' ? 'bg-white shadow text-blue-600' : 'text-gray-600 hover:text-gray-900'}`;
         }
         renderInvValChart();
     };
@@ -1989,7 +1831,7 @@ function renderInvValMetrics() {
     const lowStockItems = invValAllItems.filter(i => i.stock_level <= (i.min_stock || 10)).length;
 
     metrics.innerHTML = `
-        < div class="grid grid-cols-1 md:grid-cols-3 gap-6 p-6" >
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-6 p-6">
             <div class="p-4 bg-green-50 rounded-lg border border-green-100 flex flex-col justify-center">
                 <div class="text-xs text-green-600 uppercase font-bold tracking-wider">Total Inventory Value</div>
                 <div class="text-3xl font-bold text-green-800 mt-1">₱${totalValuation.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
@@ -2002,8 +1844,8 @@ function renderInvValMetrics() {
                 <div class="text-xs text-yellow-600 uppercase font-bold tracking-wider">Low Stock Items</div>
                 <div class="text-3xl font-bold text-yellow-800 mt-1">${lowStockItems}</div>
             </div>
-        </div >
-        `;
+        </div>
+    `;
 }
 
 function getFilteredInvValItems() {
@@ -2062,7 +1904,7 @@ function renderInvValRows() {
     document.getElementById("inv-val-count").textContent = `Showing ${filtered.length} items`;
 
     if (filtered.length === 0) {
-        tbody.innerHTML = `< tr > <td colspan="4" class="px-6 py-4 text-center text-gray-500">No items found matching criteria.</td></tr > `;
+        tbody.innerHTML = `<tr><td colspan="4" class="px-6 py-4 text-center text-gray-500">No items found matching criteria.</td></tr>`;
         return;
     }
 
@@ -2070,7 +1912,7 @@ function renderInvValRows() {
     const displayItems = filtered.slice(0, limit);
 
     tbody.innerHTML = displayItems.map(item => `
-        < tr class="hover:bg-gray-50" >
+        <tr class="hover:bg-gray-50">
             <td class="px-6 py-4 whitespace-nowrap">
                 <div class="text-sm font-medium text-gray-900">${item.name}</div>
                 <div class="text-xs text-gray-500">${item.barcode || '-'}</div>
@@ -2084,8 +1926,8 @@ function renderInvValRows() {
             <td class="px-6 py-4 whitespace-nowrap text-right text-sm font-bold text-gray-900 font-mono">
                 ₱${(item.subtotal || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </td>
-        </tr >
-        `).join('') + (filtered.length > limit ? ` < tr > <td colspan="4" class="text-center py-2 text-xs text-gray-500">...and ${filtered.length - limit} more items (export to see all)</td></tr > ` : '');
+        </tr>
+    `).join('') + (filtered.length > limit ? `<tr><td colspan="4" class="text-center py-2 text-xs text-gray-500">...and ${filtered.length - limit} more items (export to see all)</td></tr>` : '');
 }
 
 function exportInvValCSV() {
